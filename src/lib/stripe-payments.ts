@@ -31,6 +31,14 @@ export interface PaymentRecord {
   paid_at?: string;
   settled_at?: string;
   failed_at?: string;
+  /** The rest only on payments entered by hand — see manual-payments.ts. */
+  id?: string;
+  method?: string;
+  /** Check number, confirmation code, etc. Shown to the homeowner. */
+  reference?: string;
+  recorded_at?: string;
+  /** This payment is what marked the phase or change order paid. */
+  closed?: boolean;
 }
 
 /** True when this entry is money actually received. */
@@ -61,15 +69,34 @@ export function statusAtCheckout(paymentStatus: string | null | undefined): Paym
 }
 
 /**
+ * Checks and cash already received toward a phase (or a change order, when
+ * phaseIndex is omitted). Stripe payments are left out on purpose: they always
+ * cover the whole phase, and old ones for change orders were filed under the
+ * contract's deposit, so counting them would undercharge it.
+ */
+export function receivedByHand(history: unknown, phaseIndex?: number): number {
+  if (!Array.isArray(history)) return 0;
+  return settledTotal(
+    history.filter((p: any) => p?.method && (phaseIndex === undefined || toNum(p.phase_index) === phaseIndex))
+  );
+}
+
+/**
  * What a contract payment is allowed to charge, computed from the stored
  * proposal rather than trusted from the browser. Mirrors the portal: the
- * deposit and each draw are taken against the signed contract amount.
+ * deposit and each draw are taken against the signed contract amount, less any
+ * part payment already recorded by hand.
  */
 export function contractChargeFor(invoice: Record<string, any>, phaseIndex: number): number {
   const total = toNum(invoice?.amount);
-  if (phaseIndex === 0) return depositAmountOf(invoice, total);
   const phase = Array.isArray(invoice?.payment_phases) ? invoice.payment_phases[phaseIndex] : null;
-  return phase ? phaseAmountOf(phase, total) : 0;
+  const due = phaseIndex === 0 ? depositAmountOf(invoice, total) : phase ? phaseAmountOf(phase, total) : 0;
+  return Math.max(0, roundCents(due - receivedByHand(invoice?.payment_history, phaseIndex)));
+}
+
+/** The same for a change order, which is paid in one go. */
+export function changeOrderChargeFor(co: Record<string, any>): number {
+  return Math.max(0, roundCents(toNum(co?.amount) - receivedByHand(co?.payment_history)));
 }
 
 /** The contract fields that change when a phase's payment settles. */

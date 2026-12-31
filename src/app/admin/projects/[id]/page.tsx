@@ -2,7 +2,8 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import { processingPaymentFor, settledTotal } from "@/lib/stripe-payments";
+import { contractChargeFor, processingPaymentFor, receivedByHand, settledTotal, settlementUpdate } from "@/lib/stripe-payments";
+import { paymentLedger, paymentMethodLabel, paymentTargets, type LedgerEntry } from "@/lib/manual-payments";
 import { isReceiptTracked } from "@/lib/messages";
 import { toNum } from "@/lib/utils";
 import { toast } from "@/lib/toast";
@@ -46,6 +47,8 @@ import {
   orderItemsByCategory,
   type ScopeOperationPreview,
 } from "@/lib/scope-amendment";
+
+import RecordPaymentModal from "./RecordPaymentModal";
 
 export default function ProjectWorkspaceControlHub() {
   const router = useRouter();
@@ -142,6 +145,15 @@ export default function ProjectWorkspaceControlHub() {
   const [changeOrders, setChangeOrders] = useState<any[]>([]);
   const [deletingCoId, setDeletingCoId] = useState<string | null>(null);
   const coTotals = contractTotals(project, changeOrders);
+
+  // Payments received outside Stripe
+  const [recordingTarget, setRecordingTarget] = useState<string | null>(null);
+  const [removingPaymentId, setRemovingPaymentId] = useState<string | null>(null);
+  const payTargets = paymentTargets(project, changeOrders);
+  // Open on whatever is due; fall back to the latest paid one.
+  const defaultPayTarget = (payTargets.find((t) => !t.paid) ?? payTargets[payTargets.length - 1])?.key ?? null;
+  const ledger = paymentLedger(project, changeOrders);
+  const totalReceived = settledTotal(ledger);
 
   // AI Scope Amendment States
   const [amendRequest, setAmendRequest] = useState("");
@@ -734,6 +746,32 @@ export default function ProjectWorkspaceControlHub() {
     reader.readAsDataURL(file);
   };
 
+  function applyPaymentUpdate(rowId: string, update: Record<string, unknown>) {
+    if (rowId === projectId) setProject((prev: any) => ({ ...prev, ...update }));
+    else setChangeOrders((prev) => prev.map((co) => (co.id === rowId ? { ...co, ...update } : co)));
+  }
+
+  async function removePayment(entry: LedgerEntry) {
+    const amount = `$${toNum(entry.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
+    if (!confirm(`Remove the ${amount} ${paymentMethodLabel(entry)} payment for ${entry.label}? It will no longer count toward the balance.`)) return;
+    setRemovingPaymentId(entry.id!);
+    try {
+      const res = await fetch("/api/record-payment", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invoice_id: projectId, change_order_id: entry.change_order_id, payment_id: entry.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not remove the payment");
+      applyPaymentUpdate(data.row_id, data.update);
+      toast("Payment removed", "success");
+    } catch (err: any) {
+      toast(err.message, "error");
+    } finally {
+      setRemovingPaymentId(null);
+    }
+  }
+
   async function deleteChangeOrder(co: any) {
     const label = co.proposal_number || "this change order";
     const signed = co.status === "approved";
@@ -1168,27 +1206,39 @@ export default function ProjectWorkspaceControlHub() {
               </p>
             )}
           </div>
+          <div className="space-y-2.5">
           <button
             type="button"
             onClick={async () => {
               const newVal = !project?.deposit_cleared;
-              setProject((prev: any) => ({ ...prev, deposit_cleared: newVal }));
+              // Clearing the deposit also opens the next draw, as a Stripe payment does.
+              const before = { deposit_cleared: !newVal, current_phase_index: project?.current_phase_index ?? 0 };
+              const fields = newVal
+                ? settlementUpdate(project, 0)
+                : { deposit_cleared: false, ...(before.current_phase_index === 1 ? { current_phase_index: 0 } : {}) };
+              setProject((prev: any) => ({ ...prev, ...fields }));
               const { error } = await supabase
                 .from("invoices")
-                .update({ deposit_cleared: newVal })
+                .update(fields)
                 .eq("id", projectId);
               if (error) {
-                setProject((prev: any) => ({ ...prev, deposit_cleared: !newVal }));
+                setProject((prev: any) => ({ ...prev, ...before }));
                 toast("Failed to update deposit status: " + error.message, "error");
               }
             }}
-            className="flex items-center justify-between gap-3 rounded-edge border border-rule-300/70 bg-paper-100 px-3 py-2.5 transition-colors duration-300 ease-architect hover:border-rule-300 hover:bg-paper-50"
+            className="flex w-full items-center justify-between gap-3 rounded-edge border border-rule-300/70 bg-paper-100 px-3 py-2.5 transition-colors duration-300 ease-architect hover:border-rule-300 hover:bg-paper-50"
           >
             <span className="eyebrow">Deposit Paid</span>
             <span className={`flex h-4 w-8 rounded-full p-0.5 transition-all duration-300 ease-architect ${project?.deposit_cleared ? 'bg-forest-500 justify-end' : 'bg-paper-200 justify-start'}`}>
               <span className="h-3 w-3 rounded-full bg-paper-50" />
             </span>
           </button>
+          {defaultPayTarget && (
+            <button type="button" onClick={() => setRecordingTarget(defaultPayTarget)} className="btn-ink w-full">
+              Record Payment
+            </button>
+          )}
+          </div>
         </div>
 
         {/* PORTAL ANALYTICS FEED CARD */}
@@ -1780,6 +1830,21 @@ export default function ProjectWorkspaceControlHub() {
                   </button>
                 </div>
 
+                {canRemind && receivedByHand(project?.payment_history, idx) > 0 && (
+                  <p className="mt-2 text-[12px] text-ink-500 sm:pl-3">
+                    ${receivedByHand(project?.payment_history, idx).toLocaleString(undefined, { minimumFractionDigits: 2 })} received ·{" "}
+                    ${contractChargeFor(project, idx).toLocaleString(undefined, { minimumFractionDigits: 2 })} still due
+                  </p>
+                )}
+                {payTargets.some((t) => t.key === `phase:${idx}` && !t.paid) && (
+                  <button
+                    type="button"
+                    onClick={() => setRecordingTarget(`phase:${idx}`)}
+                    className="btn-ink mt-2.5 w-full py-2 text-[13px] tracking-architect sm:ml-3 sm:w-auto"
+                  >
+                    Record Payment
+                  </button>
+                )}
                 {canRemind && idx === 0 && !project?.deposit_cleared && (
                   <button
                     type="button"
@@ -1817,15 +1882,14 @@ export default function ProjectWorkspaceControlHub() {
                       if (!project?.homeowner_email) return toast("No email on file.", "error");
                       setSendingReminderIdx(idx);
                       try {
-                        const totalPaid = settledTotal(project.payment_history);
-                        const totalRemaining = toNum(project.amount) - totalPaid;
+                        const totalRemaining = coTotals.revised - totalReceived;
                         const res = await fetch("/api/send-payment-reminder", {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
                           body: JSON.stringify({
                             invoice_id: projectId,
                             phase_name: phase.name,
-                            phase_amount: phaseAmount,
+                            phase_amount: contractChargeFor(project, idx),
                             total_remaining: totalRemaining,
                             base_url: window.location.origin,
                           }),
@@ -1861,6 +1925,63 @@ export default function ProjectWorkspaceControlHub() {
           >
             Add Draw Phase
           </button>
+        </div>
+
+        {/* Payments received, online and by hand */}
+        <div className="mt-9">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-rule-300/70 pb-2.5">
+            <p className="eyebrow">Payments Received</p>
+            {defaultPayTarget && (
+              <button type="button" onClick={() => setRecordingTarget(defaultPayTarget)} className="btn-ink">
+                Record Payment
+              </button>
+            )}
+          </div>
+          {ledger.length === 0 && (
+            <p className="py-4 text-[12.5px] text-ink-500">
+              {project?.status === "approved"
+                ? "No payments recorded yet. Online payments appear here on their own; record checks and cash yourself."
+                : "Payments can be recorded once the homeowner signs the proposal."}
+            </p>
+          )}
+          {ledger.map((p, i) => (
+            <div key={p.id || p.stripe_session_id || i} className="flex items-start justify-between gap-4 border-b border-rule-300/55 py-3.5">
+              <div className="min-w-0">
+                <p className="text-[13px] font-medium text-ink-900">{p.label}</p>
+                <p className="mt-1 break-words text-[12px] text-ink-500">
+                  {p.paid_at ? new Date(p.paid_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "No date"}
+                  {" "}· {paymentMethodLabel(p)}
+                  {p.status === "processing" && " · Processing"}
+                  {p.status === "failed" && " · Did not go through"}
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-col items-end gap-1">
+                <span className={`figure text-[14px] ${p.status === "failed" ? "text-ink-400 line-through" : ""}`}>
+                  ${toNum(p.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </span>
+                {p.id && (
+                  <button
+                    type="button"
+                    onClick={() => removePayment(p)}
+                    disabled={removingPaymentId !== null}
+                    className="text-[11.5px] text-brick-600 underline-offset-4 hover:text-brick-700 hover:underline disabled:opacity-50"
+                  >
+                    {removingPaymentId === p.id ? "Removing..." : "Remove"}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {ledger.length > 0 && (
+            <dl className="flex flex-wrap justify-end gap-x-8 gap-y-2 pt-4">
+              {[["Received", totalReceived], ["Balance", coTotals.revised - totalReceived]].map(([label, value]) => (
+                <div key={label as string} className="text-right">
+                  <dt className="eyebrow">{label}</dt>
+                  <dd className="figure mt-1 text-[15px]">${(value as number).toLocaleString(undefined, { minimumFractionDigits: 2 })}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
         </div>
       </section>
 
@@ -3490,8 +3611,17 @@ export default function ProjectWorkspaceControlHub() {
                     >
                       Download PDF
                     </button>
+                    {payTargets.some((t) => t.key === `co:${co.id}` && !t.paid) && (
+                      <button
+                        type="button"
+                        onClick={() => setRecordingTarget(`co:${co.id}`)}
+                        className="text-[11.5px] font-medium text-ink-900 underline-offset-4 hover:underline"
+                      >
+                        Record payment
+                      </button>
+                    )}
                     {changeOrderIsPaid(co) ? (
-                      <span className="text-[11.5px] text-ink-400" title="A payment is recorded against it">Paid — can&apos;t delete</span>
+                      <span className="text-[11.5px] text-ink-400" title="A payment is recorded against it">Payment recorded — can&apos;t delete</span>
                     ) : (
                       <button
                         type="button"
@@ -3719,6 +3849,17 @@ export default function ProjectWorkspaceControlHub() {
       )}
 
       {/* CLIENT SPEC PROFILE INTERACTION MODAL */}
+      {recordingTarget && (
+        <RecordPaymentModal
+          invoiceId={projectId}
+          homeownerEmail={project?.homeowner_email}
+          targets={payTargets}
+          initialTarget={recordingTarget}
+          onClose={() => setRecordingTarget(null)}
+          onRecorded={applyPaymentUpdate}
+        />
+      )}
+
       {isEditModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-paper-50/55 p-3 backdrop-blur-[3px] sm:p-7">
           <div className="w-full max-w-lg animate-rise overflow-hidden rounded-sheet shadow-lift ring-1 ring-rule-300/60 bg-paper-50 text-left shadow-lift">

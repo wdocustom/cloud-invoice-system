@@ -11,7 +11,8 @@ import { depositAmountOf, depositPercentOf, displayPercent, phaseAmountOf, phase
 import { TERMS_AND_CONDITIONS } from "@/lib/terms";
 import { isReceiptTracked, isUnreadFromContractor } from "@/lib/messages";
 import { changeOrderEmailFigures, changeOrderPdfInput, contractTotals } from "@/lib/change-orders";
-import { processingPaymentFor, settledTotal } from "@/lib/stripe-payments";
+import { changeOrderChargeFor, contractChargeFor, processingPaymentFor, receivedByHand, settledTotal } from "@/lib/stripe-payments";
+import { paymentLedger, paymentMethodLabel } from "@/lib/manual-payments";
 import { buildScheduleFromItems, clampProgress, overallProgress } from "@/lib/project-schedule";
 
 interface HomeownerPortalProps {
@@ -244,6 +245,10 @@ export default function HomeownerPortalClient({
   const combinedProjectTotal = baseTotal + approvedCoTotal;
   const depositPercent = displayPercent(depositPercentOf(invoice, baseTotal));
   const depositAmount = depositAmountOf(invoice, baseTotal);
+  // What's left of it once any check or cash part payment is taken off.
+  const depositDue = isLocked ? contractChargeFor(invoice, 0) : depositAmount;
+  // Change-order payments sit on their own rows; the balance needs them all.
+  const ledger = paymentLedger(invoice, changeOrders);
 
   const handleRemoveIndex = (idx: number) => {
     if (isLocked) return;
@@ -1587,7 +1592,7 @@ export default function HomeownerPortalClient({
                         <div className="flex items-baseline justify-between border-b border-rule-300/55 pb-4">
                           <span className="eyebrow">Amount Due</span>
                           <span className="figure-hero text-[1.75rem] text-ink-900 sm:text-[2.375rem]">
-                            ${toNum(depositAmount).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}
+                            ${toNum(depositDue).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}
                           </span>
                         </div>
                         <p className="flex items-start gap-2 text-[12px] leading-relaxed text-ink-500">
@@ -1599,10 +1604,10 @@ export default function HomeownerPortalClient({
                         <button
                           type="button"
                           disabled={isPaymentLoading}
-                          onClick={() => initiateStripePayment(depositAmount, `Construction Deposit - ${invoice.homeowner_name}`, 0)}
+                          onClick={() => initiateStripePayment(depositDue, `Construction Deposit - ${invoice.homeowner_name}`, 0)}
                           className="btn-ink w-full py-3.5 text-[12.5px]"
                         >
-                          {isPaymentLoading ? "Connecting to Stripe..." : `Pay $${toNum(depositAmount).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})} Deposit`}
+                          {isPaymentLoading ? "Connecting to Stripe..." : `Pay $${toNum(depositDue).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})} Deposit`}
                         </button>
                       </div>
                     ) : (
@@ -1630,8 +1635,10 @@ export default function HomeownerPortalClient({
                   const isPaid = invoice.deposit_cleared && idx < activePhaseIdx;
                   const isFirstPhaseDepositPaid = invoice.deposit_cleared && idx === 0;
                   const isPhaseActive = idx === activePhaseIdx || (idx === 0 && !invoice.deposit_cleared);
+                  const phaseDue = contractChargeFor(invoice, idx);
+                  const partPaid = receivedByHand(invoice.payment_history, idx);
                   const phaseProcessing = !!processingPaymentFor(invoice.payment_history, idx);
-                  const canPayPhase = isPhaseActive && !(isPaid || isFirstPhaseDepositPaid) && idx > 0 && !phaseProcessing;
+                  const canPayPhase = isPhaseActive && !(isPaid || isFirstPhaseDepositPaid) && idx > 0 && !phaseProcessing && phaseDue > 0;
 
                   return (
                     <div key={idx} className={`border-b border-rule-300/50 px-5 py-5 last:border-b-0 ${isPhaseActive && !(isPaid || isFirstPhaseDepositPaid) ? 'border-l-2 border-l-bronze-500 bg-bronze-50/40' : ''}`}>
@@ -1655,6 +1662,11 @@ export default function HomeownerPortalClient({
                               <span className="font-sans text-[13px] tracking-architect text-ink-500">
                                 {displayPercent(phasePercent)}% of contract
                               </span>
+                              {isPhaseActive && !(isPaid || isFirstPhaseDepositPaid) && partPaid > 0 && (
+                                <span className="font-sans text-[13px] tracking-architect text-forest-600">
+                                  ${partPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} received
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1666,12 +1678,12 @@ export default function HomeownerPortalClient({
                         <button
                           type="button"
                           disabled={isPaymentLoading}
-                          onClick={() => initiateStripePayment(phaseVal, `${phase.name} - ${invoice.homeowner_name}`, idx)}
+                          onClick={() => initiateStripePayment(phaseDue, `${phase.name} - ${invoice.homeowner_name}`, idx)}
                           className="btn-ink mt-3.5 w-full py-2.5"
                         >
                           {isPaymentLoading ? "Connecting..." : (
                             <>
-                              Pay Now — ${toNum(phaseVal).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}
+                              Pay Now — ${toNum(phaseDue).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}
                             </>
                           )}
                         </button>
@@ -1812,10 +1824,10 @@ export default function HomeownerPortalClient({
                               <button
                                 type="button"
                                 disabled={isPaymentLoading}
-                                onClick={() => initiateStripePayment(toNum(co.amount), `Change Order${co.proposal_number ? ` ${co.proposal_number}` : ""} - ${co.description} - ${invoice.homeowner_name}`, undefined, co.id)}
+                                onClick={() => initiateStripePayment(changeOrderChargeFor(co), `Change Order${co.proposal_number ? ` ${co.proposal_number}` : ""} - ${co.description} - ${invoice.homeowner_name}`, undefined, co.id)}
                                 className="btn-ink w-full py-2.5"
                               >
-                                {isPaymentLoading ? "Connecting..." : "Pay Now"}
+                                {isPaymentLoading ? "Connecting..." : `Pay Now — $${changeOrderChargeFor(co).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                               </button>
                             )}
                           </div>
@@ -1842,17 +1854,18 @@ export default function HomeownerPortalClient({
                   </span>
                 </div>
 
-                {Array.isArray(invoice.payment_history) && invoice.payment_history.length > 0 && (
+                {ledger.length > 0 && (
                   <>
                     <p className="eyebrow border-b border-rule-300/55 bg-paper-50/60 px-6 py-3">Payment Receipts</p>
-                    {invoice.payment_history.map((pmt: any, i: number) => (
+                    {ledger.map((pmt: any, i: number) => (
                       <div key={i} className="flex items-start justify-between gap-4 border-b border-rule-300/50 px-6 py-5">
                         <div className="min-w-0">
                           <p className="text-[12.5px] font-medium text-ink-900">
-                            {pmt.phase_index === 0 ? "Deposit" : (invoice.payment_phases?.[pmt.phase_index]?.name || `Phase ${pmt.phase_index + 1} Draw`)}
+                            {pmt.label}
                           </p>
                           <p className="mt-1 font-sans text-[13px] tracking-architect text-ink-500">
-                            {new Date(pmt.paid_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                            {new Date(pmt.paid_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', ...(pmt.method ? {} : { hour: 'numeric', minute: '2-digit' }) })}
+                            {pmt.method && ` · ${paymentMethodLabel(pmt)}`}
                             {pmt.customer_email && ` · ${pmt.customer_email}`}
                           </p>
                         </div>
@@ -1870,13 +1883,13 @@ export default function HomeownerPortalClient({
                       <div className="flex items-baseline justify-between px-6 py-5">
                         <dt className="eyebrow">Total Paid</dt>
                         <dd className="figure text-[14px] text-forest-600">
-                          ${settledTotal(invoice.payment_history).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          ${settledTotal(ledger).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                         </dd>
                       </div>
                       <div className="flex items-baseline justify-between bg-paper-50/60 px-6 py-5">
                         <dt className="eyebrow-ink">Remaining Balance</dt>
                         <dd className="figure text-[17px]">
-                          ${(combinedProjectTotal - settledTotal(invoice.payment_history)).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          ${(combinedProjectTotal - settledTotal(ledger)).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                         </dd>
                       </div>
                     </dl>

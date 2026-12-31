@@ -365,7 +365,7 @@ export function cannotDeleteChangeOrder(
   if (changeOrderIsPaid(co)) {
     return {
       status: 409,
-      error: "This change order has been paid, so it can't be deleted. Refund the payment in Stripe first if it needs to be reversed.",
+      error: "This change order has been paid, so it can't be deleted. Remove the recorded payment, or refund it in Stripe, first if it needs to be reversed.",
     };
   }
   if (co.status === "approved") {
