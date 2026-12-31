@@ -7,7 +7,10 @@ export const supabase = new Proxy({} as SupabaseClient, {
     if (!_supabase) {
       _supabase = createClient(
         process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+        // Next caches server-side fetches across requests, even on a
+        // force-dynamic page, which left the portal showing old balances.
+        { global: { fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }) } }
       );
     }
     const value = (_supabase as any)[prop];

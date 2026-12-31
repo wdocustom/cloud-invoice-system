@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
 import { toNum } from "@/lib/utils";
-import { contractChargeFor, processingPaymentFor } from "@/lib/stripe-payments";
+import { changeOrderChargeFor, contractChargeFor, processingPaymentFor } from "@/lib/stripe-payments";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
@@ -55,7 +55,7 @@ export async function POST(request: Request) {
       if (processingPaymentFor(co.payment_history)) {
         return NextResponse.json({ error: "A bank payment for this change order is already processing." }, { status: 409 });
       }
-      amount = toNum(co.amount);
+      amount = changeOrderChargeFor(co);
       description = `Change Order${co.proposal_number ? ` ${co.proposal_number}` : ""}${who}`;
       metadata = { invoice_id, change_order_id, payment_type: "change_order" };
     } else {

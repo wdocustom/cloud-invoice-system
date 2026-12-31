@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { Resend } from "resend";
 import { depositAmountOf, depositPercentOf, displayPercent, resolvePhases } from "@/lib/payment-schedule";
+import { contractChargeFor } from "@/lib/stripe-payments";
 import { buildDepositEmailHtml } from "@/lib/email-templates";
 
 function getSupabase() {
@@ -45,7 +46,7 @@ export async function POST(request: Request) {
 
     const { data: invoice, error: fetchErr } = await supabase
       .from("invoices")
-      .select("homeowner_name, homeowner_email, project_title, job_address, amount, deposit_percentage, deposit_amount, homeowner_options, homeowner_selections, proposal_number, signed_at, estimated_start_date, project_length, payment_phases")
+      .select("homeowner_name, homeowner_email, project_title, job_address, amount, deposit_percentage, deposit_amount, homeowner_options, homeowner_selections, proposal_number, signed_at, estimated_start_date, project_length, payment_phases, payment_history")
       .eq("id", invoice_id)
       .single();
 
@@ -67,7 +68,8 @@ export async function POST(request: Request) {
       homeowner_name: invoice.homeowner_name || "there",
       project_title: invoice.project_title,
       job_address: invoice.job_address || "",
-      deposit_amount: depositAmount,
+      // Less any part payment already recorded by check or cash.
+      deposit_amount: contractChargeFor(invoice, 0),
       total_amount: invoice.amount || 0,
       portal_url: portalUrl,
       deposit_percentage: displayPercent(depositPercentOf(invoice, invoice.amount)),
